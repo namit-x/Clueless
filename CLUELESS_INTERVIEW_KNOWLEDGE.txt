@@ -1,0 +1,1582 @@
+CLUELESS INTERVIEW KNOWLEDGE
+============================
+
+Purpose of this file
+--------------------
+
+This is an interview-focused technical summary of the ClueLess repository. It
+prioritizes the parts you are most likely to defend in an SDE interview:
+architecture, authentication, RBAC, PostgreSQL, connection pooling, dispatching,
+duplicate requests, auth-related DB load, concurrency, and core gameplay.
+
+This file is based on the repository contents and git history. It avoids
+inventing details. Where exact production data or logs are not present, that is
+called out explicitly.
+
+
+1. PROJECT + ARCHITECTURE
+=========================
+
+What ClueLess does
+------------------
+
+ClueLess is a Next.js 15 App Router application for running a live, multi-game
+team competition. Teams register, log in, see active games, start a game when it
+is live, play rounds, submit answers, and receive game-state screens such as
+waiting, playing, failed, completed, or time-over. Admin users manage games,
+teams, registration settings, penalties, progress, members, and leaderboard
+views.
+
+Main users/roles
+----------------
+
+- team: the competition participant identity. A team logs in using team name and
+  password, plays games, submits answers, and views its dashboard/progress.
+- admin: an organizer identity configured through environment variables. Admins
+  start/end/restart games, approve/reject teams, view members/progress, toggle
+  registration, adjust penalties, and view leaderboards.
+- members table roles: members have "leader" or "user" in the database, but the
+  application RBAC is based on JWT role "team" or "admin". The member role is
+  not used as a top-level API authorization role in the inspected code.
+
+Main features
+-------------
+
+- Team registration with members and exactly one leader.
+- Team/admin login.
+- Cookie-based JWT app session.
+- Single-session tracking through a sessions table.
+- Admin game control: create/start/end/restart games.
+- Admin team moderation: list/approve/reject teams.
+- Admin progress/members/leaderboard/penalty APIs.
+- Team dashboard showing game list/status.
+- Team gameplay endpoints for starting a game, fetching the current round, and
+  submitting answers.
+- Multiple game engines/services: Treasure Hunt, Blind Code, Digit Manipulation,
+  Quiz, Quiz V2.
+- Supabase Realtime subscriptions for dashboard/game UI updates.
+- Native PostgreSQL access through a pg Pool.
+
+Overall architecture
+--------------------
+
+The repository describes and mostly follows a layered backend architecture:
+
+app/api/**/route.ts -> controllers/ -> services/ -> lib/repositories/ -> PostgreSQL
+
+What each layer means in this project:
+
+- Route handlers under app/api are the HTTP boundary. They read the request,
+  call verifyToken, validate route params/body in many endpoints, and call
+  controllers.
+- Controllers under controllers/ are thin wrappers. They validate basic
+  controller-level inputs and delegate orchestration to services.
+- Services under services/ hold business logic: game dispatch, state resolution,
+  session creation/revocation, answer checking, rate limiting, and transaction
+  orchestration decisions.
+- Repositories under lib/repositories/ are the database access boundary. They
+  execute parameterized SQL through lib/db.ts and should not contain product
+  orchestration logic.
+- PostgreSQL stores durable application state: teams, members, games, rounds,
+  progress, sessions, submissions, results, route mappings, reward words, etc.
+
+Important directories/files
+---------------------------
+
+- app/api/: Next.js API route handlers.
+- app/(auth)/login/page.tsx and app/(auth)/register/page.tsx: auth UI.
+- app/(app)/dashboard/page.tsx and app/(app)/games/page.tsx: team dashboard and
+  gameplay page.
+- controllers/: controller layer.
+- services/: business logic layer.
+- services/games/: game-specific engines/services.
+- services/gameService.ts: central game dispatch/orchestration.
+- services/submissionService.ts: answer submission dispatcher.
+- services/teamGameStateResolver.ts: single source of truth for team game state.
+- lib/repositories/: canonical repository layer.
+- lib/db.ts: native pg Pool configuration.
+- lib/auth.ts: JWT creation.
+- middleware/verifyToken.ts: API-side JWT and session validation.
+- middleware/validateAdmin.ts: admin role guard.
+- middleware.ts: Next.js middleware for page protection, feature flags, and CSRF
+  Origin checks for mutating API requests.
+- store/: Redux Toolkit slices/selectors.
+- hooks/useTeamRealtimeSubscriptions.ts and hooks/useRealtimeSubscriptions.ts:
+  Supabase Realtime subscriptions.
+- schema.sql and supabase/migrations/: database schema history.
+
+Frontend -> backend -> database flow
+------------------------------------
+
+Example: a team submits a round answer.
+
+1. React game component calls POST /api/v1/rounds/[roundId]/submissions with
+   credentials: "include", so the session cookie is sent.
+2. app/api/v1/rounds/[roundId]/submissions/route.ts calls verifyToken(req).
+3. verifyToken reads the HTTP-only session cookie, verifies the JWT, and checks
+   the sessions table to make sure the session is still valid.
+4. The route validates roundId as UUID and validates body with Zod:
+   answer must be a non-empty string up to 1000 characters.
+5. The route calls submitAnswerController(teamId, roundId, answer).
+6. The controller checks answer type and calls submitAnswerService.
+7. submitAnswerService rate-limits submissions per team, checks that the team
+   owns the active round, fetches round context from roundsRepo, then dispatches
+   to the correct game-specific submit function based on the game name.
+8. The game-specific service checks the answer, updates team_round_progress,
+   inserts submissions, advances rounds, and may update team_game_results.
+9. The result returns back through service -> controller -> route -> client JSON.
+
+
+2. TECH STACK
+=============
+
+Important technologies actually used
+------------------------------------
+
+- Next.js 15 App Router: full-stack React framework. Pages live under app/ and
+  API routes under app/api/**/route.ts.
+- TypeScript: used throughout frontend, backend route handlers, services,
+  repositories, validators, and state.
+- React 18: UI components and hooks.
+- Redux Toolkit + React Redux: client state management in store/slices and
+  store/selectors. Auth, team dashboard, games, admin games, and admin teams use
+  slices.
+- PostgreSQL: primary application database.
+- pg: native PostgreSQL client/pool in lib/db.ts. This project does not use a
+  full ORM such as Prisma/Drizzle in the inspected code.
+- Supabase Auth: used for team password storage/verification. Registration calls
+  supabaseAdmin().auth.admin.createUser, and login calls
+  supabaseAuthClient.auth.signInWithPassword.
+- Supabase Realtime: used on the client for realtime table-change subscriptions.
+- jose: used in lib/auth.ts to create signed JWTs with SignJWT. middleware.ts
+  also uses jose jwtVerify for lightweight page middleware verification.
+- jsonwebtoken: used in middleware/verifyToken.ts to verify JWTs for API
+  requests.
+- Zod: request validation in auth, submissions, registration, team step-one, and
+  game creation schemas.
+- bcrypt: present in package.json, but no actual bcrypt hash/compare usage was
+  found in the inspected app code. Password hashing is delegated to Supabase Auth
+  for teams.
+- Tailwind CSS + Radix UI + lucide-react/FontAwesome: frontend styling and UI.
+- Recharts: charts/visualization dependency, likely for admin/dashboard UI.
+- uuid: dependency for UUID handling; code also validates UUIDs via lib/validateUUID.ts.
+
+
+3. AUTHENTICATION - HIGH PRIORITY
+=================================
+
+Signup / registration
+---------------------
+
+Main file: app/api/auth/register/route.ts
+
+Flow:
+
+1. POST /api/auth/register receives teamName, teamSize, password, members[].
+2. It rate-limits by IP using rateLimit("register:<ip>", 10, 1 hour).
+3. It checks registration state with isRegistrationEnabled from
+   lib/repositories/settingsRepo.ts.
+4. It validates the body using teamSignupSchema from validators/team.ts:
+   teamName min 3, password min 6, teamSize 1..10, each member has name, mobile,
+   email, branch, isLeader.
+5. It enforces members.length === teamSize.
+6. It enforces exactly one leader.
+7. It lowercases/trims the leader email and uses it as the owner email.
+8. It creates a Supabase Auth user through supabaseAdmin().auth.admin.createUser
+   with email, password, email_confirm: true, and team_name metadata.
+9. It inserts the team and members through createTeamWithMembersRepo.
+10. If DB insertion fails after Supabase user creation, it deletes the Supabase
+    Auth user to avoid an orphaned auth account.
+
+Important implementation detail:
+
+- createTeamWithMembersRepo in lib/repositories/teamsRepo.ts uses a PostgreSQL
+  transaction. It inserts teams first, then members, and commits only after all
+  members are inserted. On error it rolls back.
+- The current insert sets is_approved to true during registration.
+
+Login
+-----
+
+Main file: app/api/auth/login/route.ts
+
+Input validation:
+
+- loginSchema requires teamName.trim().min(1) and password.min(1).
+- Login is rate-limited by normalized team name:
+  rateLimit("login:<teamNameLower>", 10, 15 minutes).
+
+Admin login:
+
+1. Admin names come from ADMIN_STRINGS split by comma.
+2. Admin passwords come from ADMIN_PASS split by comma.
+3. The code finds an index where adminName matches normalized teamName and the
+   same-index password equals the submitted password.
+4. If matched, it creates/replaces a session row via createSessionController.
+5. It signs an app JWT with role "admin", adminName, and sessionId.
+6. It returns user metadata and sets the session cookie.
+
+Important admin-auth caveat:
+
+- Admin password verification is direct environment-variable string comparison.
+  The inspected code does not hash admin passwords. In an interview, do not claim
+  admin passwords are bcrypt-hashed by this app.
+
+Team login:
+
+1. getTeamForLoginRepo(normalizedTeamName) fetches team_id, team_name, owner_id.
+2. If no team/owner_id, login fails with 401.
+3. getLeaderEmailForTeamRepo(teamId) fetches the leader email from members.
+4. Supabase Auth verifies the password:
+   supabaseAuthClient.auth.signInWithPassword({ email: ownerEmail, password }).
+5. If Supabase Auth succeeds, the app creates/replaces its own session row in
+   public.sessions.
+6. The app signs its own JWT with role "team", teamId, teamName, sessionId.
+7. It returns user metadata and sets an HTTP-only session cookie.
+
+Password hashing and verification
+---------------------------------
+
+- For teams, password hashing and password verification are handled by Supabase
+  Auth. The app passes the password to Supabase at registration and login.
+- The repository includes bcrypt as a dependency, but no bcrypt hash/compare call
+  was found in actual app code.
+- For admins, the app compares submitted password directly against ADMIN_PASS.
+
+JWT creation
+------------
+
+Main file: lib/auth.ts
+
+- createSessionToken(payload) uses jose SignJWT.
+- Algorithm: HS256.
+- Secret: JWT_SECRET from environment, encoded with TextEncoder.
+- Expiration: 7d.
+- Payload types:
+  - AdminPayload: { role: "admin", adminName, sessionId }
+  - UserPayload: { role: "team", teamId, teamName, sessionId }
+- The token also gets iat and exp via jose.
+
+Cookies
+-------
+
+Login route sets:
+
+- name: session
+- value: signed JWT
+- httpOnly: true
+- secure: process.env.NODE_ENV === "production"
+- sameSite: "lax"
+- path: "/"
+- maxAge: 60 * 60 * 24 * 7
+
+Logout deletes the cookie in lib/cookies.ts by setting value to empty string and
+expires to new Date(0), preserving httpOnly/secure/sameSite/path settings.
+
+JWT verification and authenticated requests
+-------------------------------------------
+
+Main file: middleware/verifyToken.ts
+
+verifyToken(req):
+
+1. Reads req.cookies.get("session")?.value.
+2. If missing, logs missing cookie and throws "Unauthorized".
+3. Calls jwt.verify(token, JWT_SECRET) using jsonwebtoken.
+4. Ensures decoded payload exists.
+5. Ensures decoded.sessionId exists.
+6. Determines ownerType:
+   - role === "admin" -> admin
+   - otherwise -> team
+7. Determines ownerId:
+   - team -> decoded.teamId
+   - admin -> rebuilds admin_<index> by locating adminName in ADMIN_STRINGS.
+8. Calls validateSessionRepo({ ownerType, ownerId, sessionId }).
+9. validateSessionRepo queries public.sessions where owner_type, owner_id,
+   session_id match and expires_at > NOW().
+10. If no session row is found, verification fails.
+11. Returns decoded payload to the API route.
+
+Invalid or expired token handling
+---------------------------------
+
+- jwt.verify handles signature and exp validation.
+- verifyToken converts most verification failures into Error("Invalid token"),
+  while missing cookie throws Error("Unauthorized").
+- Routes commonly translate Unauthorized/Invalid token into 401 responses.
+- Some routes catch all errors and return 400 or 401 generically; error handling
+  is not perfectly standardized.
+
+Logout
+------
+
+Main file: app/api/auth/logout/route.ts
+
+1. Attempts verifyToken(req).
+2. Reconstructs ownerType and ownerId.
+3. Calls revokeSessionController, which deletes the matching row from sessions.
+4. Even if revocation fails, it clears the cookie.
+5. Returns success true.
+
+Login trace
+-----------
+
+Login -> credentials validation -> password verification -> JWT -> cookie ->
+subsequent request -> JWT verification -> user identification:
+
+1. app/(auth)/login/page.tsx sends POST /api/auth/login with credentials include.
+2. app/api/auth/login/route.ts validates body with Zod.
+3. Admin path: compare against ADMIN_STRINGS/ADMIN_PASS.
+4. Team path: find team, find leader email, call Supabase signInWithPassword.
+5. createSessionController creates/replaces a sessions row.
+6. createSessionToken signs HS256 JWT containing role and sessionId.
+7. response.cookies.set stores it as HTTP-only session cookie.
+8. Client also decodes token payload to store display/session metadata in Redux
+   and localStorage. The cookie remains the real auth credential for APIs.
+9. Later API request sends the cookie automatically.
+10. verifyToken validates JWT and sessions row, then the route uses decoded
+    teamId/adminName/role.
+
+
+4. RBAC - HIGH PRIORITY
+=======================
+
+Actual roles
+------------
+
+- admin: top-level administrative role in JWT.
+- team: top-level participant role in JWT.
+- leader/user: member-level labels stored in members.role, but not used as the
+  API authorization role in the inspected code.
+
+What each role can do
+---------------------
+
+Team can:
+
+- Access /dashboard and /games pages through middleware.ts page checks.
+- GET /api/game/current to list games from a team-safe response.
+- POST /api/v1/games/[gameId]/start to start that team on a live game.
+- GET /api/v1/games/current/round to fetch current round state.
+- POST /api/v1/rounds/[roundId]/submissions to submit an answer.
+- POST /api/v1/games/[gameId]/final-submission for Quiz V2 final answer.
+- GET /api/v1/teams/me/progress.
+
+Admin can:
+
+- Access /admin pages through middleware.ts page checks.
+- Create games through app/api/admin/games/route.ts.
+- Start/end/restart games through app/api/v1/admin/games/[gameId] routes.
+- List teams, approve/reject teams, view members/progress.
+- Toggle registration.
+- Adjust penalty and view penalty history.
+- View leaderboard.
+
+Where authorization is checked
+------------------------------
+
+- Page-level role redirects happen in middleware.ts:
+  - /admin requires JWT role admin.
+  - /dashboard and /games require JWT role team.
+- API-level authentication is done by verifyToken(req) in route handlers.
+- API-level admin authorization is done by validateAdmin(user), which throws
+  Forbidden unless user.role === "admin".
+
+Important distinction:
+
+- middleware.ts does not deeply authenticate/authorize all API calls. For API
+  paths it mainly enforces feature flags and CSRF Origin checks, then returns
+  NextResponse.next().
+- The real API protection is inside individual route handlers via verifyToken
+  and validateAdmin.
+
+Concrete examples
+-----------------
+
+1. Admin start game:
+   - File: app/api/v1/admin/games/[gameId]/start/route.ts
+   - Calls verifyToken(req), then validateAdmin(user), then validates gameId as
+     UUID, then calls startGameController(gameId).
+   - A team token cannot pass validateAdmin.
+
+2. Team answer submission:
+   - File: app/api/v1/rounds/[roundId]/submissions/route.ts
+   - Calls verifyToken(req), requires user.teamId, validates roundId/body, then
+     submits as that teamId from the token.
+   - The client cannot choose another teamId in the body.
+
+3. Admin team approval:
+   - File: app/api/v1/admin/teams/[teamId]/approve/route.ts
+   - Validates teamId UUID, authenticates with verifyToken, authorizes with
+     validateAdmin, then calls approveTeamController.
+
+RBAC caveat found in code
+-------------------------
+
+- app/api/v1/admin/games/route.ts currently calls verifyToken(req) but does not
+  call validateAdmin(user) before returning the games list. That means any valid
+  session may be able to call that endpoint unless protected elsewhere. Other
+  admin endpoints generally do use validateAdmin.
+
+Interview-safe claim:
+
+- Authorization is enforced on the backend for most sensitive admin APIs, not
+  only on the frontend. However, there is at least one admin-prefixed route that
+  appears to authenticate without enforcing admin role, so the implementation is
+  not perfectly uniform.
+
+
+5. POSTGRESQL + DATABASE - HIGH PRIORITY
+========================================
+
+Database library / ORM
+----------------------
+
+- The app uses the native pg package.
+- There is no full ORM in the inspected code.
+- All canonical DB access should go through lib/repositories/* using the Pool
+  exported from lib/db.ts.
+
+Database connection creation
+----------------------------
+
+Main file: lib/db.ts
+
+Current Pool configuration:
+
+- user: PG_USER
+- host: PG_HOST
+- database: PG_DATABASE
+- password: PG_PASSWORD
+- port: PG_PORT or 5432
+- ssl: enabled if PG_SSL is true/1 or NODE_ENV is production
+- ssl.rejectUnauthorized controlled by PG_SSL_REJECT_UNAUTHORIZED === "true"
+- ssl.ca from PG_SSL_CA if provided
+- max: 20
+- idleTimeoutMillis: 30000
+- connectionTimeoutMillis: 5000
+- statement_timeout: 15000
+- query_timeout: 15000
+
+Important tables
+----------------
+
+- teams: team_id, team_name, team_size, owner_id, is_approved.
+- members: member_id, team_id, name, mobile, email, branch, is_leader, role.
+- sessions: owner_type, owner_id, session_id, expires_at, plus later columns
+  status, revoked_at, last_seen_at, user_agent.
+- games: id, name, order_index, status, started_at, ended_at, is_active,
+  description.
+- rounds: id, game_id, round_number, title, configuration jsonb.
+- team_round_progress: team_id, round_id, status, attempt_count, timestamps,
+  metadata jsonb.
+- submissions: team_id, round_id, submitted_answer, is_correct,
+  evaluation_result, timestamps.
+- team_game_results: one row per team/game, started_at, completed_at,
+  completion_time, penalty_seconds, status.
+- reward_words: Quiz V2 word assigned per team/game.
+- final_submissions: Quiz V2 final sentence/answer attempts.
+- routes, locations, location_clues, route_locations, team_routes: Treasure Hunt
+  route/clue mapping.
+- app_settings: key/value flags such as registration_enabled.
+- admin_penalty_audit_logs and admin_logs: admin activity/audit records.
+
+Important relationships
+-----------------------
+
+- members.team_id -> teams.team_id
+- rounds.game_id -> games.id
+- submissions.team_id -> teams.team_id
+- submissions.round_id -> rounds.id
+- team_round_progress.team_id -> teams.team_id
+- team_round_progress.round_id -> rounds.id
+- team_game_results.team_id -> teams.team_id
+- team_game_results.game_id -> games.id
+- reward_words.team_id -> teams.team_id
+- reward_words.game_id -> games.id
+- final_submissions.team_id -> teams.team_id
+- team_routes.team_id -> teams.team_id
+- team_routes.route_id -> routes.id
+
+Important constraints / indexes
+-------------------------------
+
+From schema.sql and migrations:
+
+- teams.team_name unique.
+- games.name unique.
+- rounds unique on (game_id, round_number).
+- team_round_progress unique on (team_id, round_id).
+- reward_words unique on (team_id, game_id).
+- final_submissions unique on team_id.
+- team_game_results unique on (team_id, game_id).
+- sessions.session_id unique.
+- sessions unique on (owner_type, owner_id), added by
+  20260312130000_add_session_columns.sql for one active/replaced session per
+  owner.
+- team_routes unique on team_id.
+- admin_penalty_audit_logs has an index on (team_game_result_id, created_at).
+
+Important queries / patterns
+----------------------------
+
+- createTeamWithMembersRepo uses BEGIN/COMMIT/ROLLBACK to insert a team and all
+  members atomically.
+- createOrReplaceSessionRepo uses INSERT ... ON CONFLICT(owner_type, owner_id)
+  DO UPDATE to rotate session_id for single-login behavior.
+- validateSessionRepo checks session validity with owner_type, owner_id,
+  session_id, and expires_at > NOW().
+- createTeamGameResult uses INSERT ... ON CONFLICT(team_id, game_id) DO NOTHING
+  then fetches existing row. This supports duplicate start retries.
+- initializeTeamRoundProgressRepo and initializeTeamRoundProgressForTeamRepo use
+  INSERT ... SELECT ... ON CONFLICT(team_id, round_id) DO NOTHING.
+- submitAndDecrementAttemptRepo atomically increments attempt_count only when
+  status = 'ACTIVE' and attempt_count < maxAttempts.
+- submitAndAdvanceRoundRepo uses a transaction to insert the submission,
+  complete the round, activate the next round, and maybe complete the game.
+- getRoundContextRepo joins rounds to games and returns configuration plus
+  gameName. This powers submission dispatch.
+- getClueAndAnswerForRoundRepo combines clue and answer lookup into a single DB
+  query for Treasure Hunt.
+
+
+6. CONNECTION POOLING - VERY HIGH PRIORITY
+==========================================
+
+Current implementation
+----------------------
+
+Current file: lib/db.ts
+
+The current implementation exports one module-level pg Pool. Every repository
+imports this same pool. Simple queries call pool.query(...). Multi-statement
+transactions call pool.connect(), run BEGIN/COMMIT/ROLLBACK, and release the
+client in finally.
+
+Current Pool settings include max 20, 30s idle timeout, 5s connection timeout,
+and 15s statement/query timeouts. SSL is environment-aware and is enabled in
+production or when PG_SSL is true/1.
+
+Original / historical implementation found in git
+-------------------------------------------------
+
+The earliest lib/db.ts versions created a module-level pg Pool with hardcoded
+connection settings and no explicit max/idle/connection/query timeout options.
+Credential values existed in history; they are not reproduced here.
+
+Observed history:
+
+- cede0af "database connected": module-level Pool with hardcoded user/host/db/
+  password/port and no explicit pool limits/timeouts.
+- 70200eb "updated pool configs": added SSL rejectUnauthorized false, but still
+  hardcoded connection config.
+- 4a8c8c5 "debug: removed unwanted session validations": added max: 5,
+  idleTimeoutMillis: 30000, connectionTimeoutMillis: 5000, and a pool pre-warm
+  query.
+- 031df27 "made production improvements and resolved vulnerabilities": moved DB
+  credentials to environment variables, made SSL environment-aware, added
+  statement_timeout and query_timeout, removed the session cache, and restored DB
+  session validation.
+- f78f856 "fixed th 3rd time": changed pool max from 5 to 20.
+
+What was wrong
+--------------
+
+The repo supports a few concrete claims:
+
+1. Early DB config was not production-safe:
+   - hardcoded credentials,
+   - no explicit pool size,
+   - no query/statement timeout,
+   - SSL config evolved later.
+
+2. Load issues were not only a raw pool-size issue. The strongest evidence in
+   the repo shows request bursts from frontend/realtime/user actions causing too
+   many backend calls, which then translated into DB pool pressure.
+
+3. One backend duplicate-start path was specifically identified in comments as
+   causing DB pool exhaustion from duplicate concurrent calls.
+
+Evidence:
+
+- services/gameService.ts comments around startTeamGameService mention rapid
+  duplicate clicks and recovery when a prior call created a game_result row but
+  timed out before round rows were inserted.
+- Git history f78f856 says idempotency prevents DB pool exhaustion from
+  duplicate concurrent calls.
+- Deleted history doc FETCH_CURRENT_ROUND_STABILIZATION.md says multiple
+  simultaneous triggers caused request bursts, excessive API calls, and database
+  connection pool exhaustion.
+
+Symptoms/errors
+---------------
+
+What the repo proves:
+
+- Request bursts against gameplay APIs.
+- DB pool exhaustion is explicitly mentioned in comments/history docs.
+- Team start calls could partly complete: game_result row created, then the call
+  timed out before round progress rows were inserted.
+
+What cannot be determined from repo alone:
+
+- Exact production PostgreSQL error strings, such as "too many clients" or
+  "remaining connection slots are reserved", were not found in current tracked
+  logs/docs.
+- Exact request counts and database connection metrics are not present.
+- Exact external monitoring source is not present.
+
+Cause
+-----
+
+The most defensible root cause:
+
+- Under live/concurrent use, duplicate frontend triggers caused duplicate API
+  requests. Each request ran authentication/session checks and game queries
+  through the pg Pool. Some duplicate start/current-round flows were expensive
+  enough to put pressure on the pool.
+- A too-small pool max of 5 existed before f78f856 increased it to 20, but the
+  more important fix was reducing duplicate work and making operations
+  idempotent. Increasing pool size alone does not fix duplicate request storms.
+
+Fixes
+-----
+
+DB-level/config fixes:
+
+- Move DB credentials to environment variables.
+- Use one shared module-level pg Pool.
+- Add explicit pool max/idle/connection timeouts.
+- Add statement_timeout and query_timeout.
+- Make SSL environment-aware.
+- Increase max from 5 to 20 in current lib/db.ts.
+
+Backend idempotency fixes:
+
+- startTeamGameService checks getTeamGameResult(teamId, gameId) first.
+- If a result already exists, it avoids heavy duplicate initialization.
+- It reruns initializeTeamRoundProgressForTeamRepo, which is idempotent because
+  of ON CONFLICT(team_id, round_id) DO NOTHING.
+- It calls the game-specific team start handler and treats ROUND_ACTIVATION_FAILED
+  as alreadyStarted when the team is already past round 1.
+- createTeamGameResult itself uses ON CONFLICT(team_id, game_id) DO NOTHING.
+
+Frontend duplicate request fixes:
+
+- components/dashboard/GameGrid.tsx uses inFlightRef Set to avoid multiple
+  simultaneous POST /api/v1/games/[gameId]/start calls per game.
+- Game components use isFetchingRef, pendingFetchRef, debounceFetchRef, and
+  meaningful-state comparison to avoid overlapping or unnecessary
+  GET /api/v1/games/current/round calls.
+- Realtime events are filtered to relevant table changes/team IDs.
+
+Why the fix works
+-----------------
+
+- The shared Pool caps backend DB concurrency instead of creating unbounded
+  connections.
+- Timeouts prevent slow/hung DB work from occupying a pool client indefinitely.
+- Frontend guards reduce duplicate requests before they hit the backend.
+- Backend idempotency means duplicate/retry start requests converge to the same
+  state instead of creating duplicate rows or repeating heavy setup.
+- Database unique constraints and ON CONFLICT make retry behavior safe.
+
+
+7. DISPATCH SYSTEM - VERY HIGH PRIORITY
+=======================================
+
+What the dispatch system is
+---------------------------
+
+The dispatch system is the backend routing pattern that sends a generic game
+request to the correct game-specific service based on the game being played.
+Instead of every route knowing Treasure Hunt, Blind Code, Digit Manipulation, or
+Quiz V2 details, the route/controller calls generic services, and those services
+dispatch to the correct game engine.
+
+Why it exists
+-------------
+
+- Multiple games share common HTTP endpoints:
+  - start a team game,
+  - fetch current round,
+  - submit answer.
+- Each game has different internal logic:
+  - Treasure Hunt uses route/location clues.
+  - Digit Manipulation uses generated number operations.
+  - Blind Code uses code/challenge evaluation.
+  - Quiz V2 uses question/options plus ASCII/reward-word metadata and a final
+    submission phase.
+- Dispatch keeps route handlers stable while allowing game-specific logic to
+  live in services/games/*.
+
+Where it sits in the architecture
+---------------------------------
+
+Routes/controllers call services/gameService.ts or services/submissionService.ts.
+Those services dispatch to services/games/<game>Service.ts. The game service
+then uses repositories for database queries.
+
+Key files/functions
+-------------------
+
+- services/gameService.ts
+  - getStartGameHandler(gameName)
+  - getCurrentRoundHandler(gameName)
+  - getTeamStartHandler(gameName)
+  - startGameService(gameId)
+  - startTeamGameService(teamId, gameId)
+  - getCurrentRoundService(teamId)
+- services/submissionService.ts
+  - submitAnswerService(teamId, roundId, answer)
+- services/games/gameplayHandlers.ts
+  - teamStartHandlers
+  - currentRoundHandlers
+  - submissionHandlers
+  - Note: this file contains a registry map, but current submissionService uses
+    a switch with dynamic imports instead of consuming submissionHandlers.
+- services/games/treasureHuntService.ts
+  - representative engine used in this summary.
+
+How game mapping/routing works
+------------------------------
+
+In gameService.ts:
+
+- getStartGameHandler maps game.name to startTreasureHuntGame,
+  startBlindCodeGame, startQuizGame, startDigitManipulationGame, or
+  startQuizV2Game.
+- getCurrentRoundHandler maps game.name to getTreasureHuntRound,
+  getBlindCodeRound, getDigitManipulationRound, or getQuizV2Round.
+- getTeamStartHandler maps game.name to startTreasureHuntForTeam,
+  startBlindCodeForTeam, startDigitManipulationForTeam, or startQuizV2ForTeam.
+
+In submissionService.ts:
+
+- getRoundContextRepo(roundId) joins rounds to games and returns gameName,
+  gameId, roundNumber, and configuration.
+- submitAnswerService switches on roundContext.gameName and calls the
+  game-specific submit function with the right parameters.
+
+Request transformation
+----------------------
+
+The generic route receives HTTP-level data:
+
+- cookie,
+- roundId or gameId,
+- body.answer.
+
+The backend transforms that into game-engine inputs:
+
+- teamId comes from JWT, not from the client body.
+- roundId/gameId comes from validated path params.
+- roundNumber, gameName, and configuration come from getRoundContextRepo.
+- Some engines also receive configuration jsonb from rounds.configuration.
+- Treasure Hunt receives teamId, roundId, answer, roundNumber, gameId.
+- Blind Code/Digit Manipulation/Quiz V2 receive configuration where needed.
+
+What the engine returns
+-----------------------
+
+Game-specific services return plain objects consumed by the client. Examples:
+
+- Treasure Hunt current round: roundId, round, clue, attemptsLeft.
+- Treasure Hunt submit answer:
+  - { status: "CORRECT" }
+  - { status: "COMPLETED" }
+  - { status: "INCORRECT", attemptsUsed, attemptsLeft }
+  - { status: "FAILED", reason, attemptsUsed, attemptsLeft, message }
+- Quiz V2 submit answer:
+  - CORRECT, INCORRECT, ROUND_FAILED, ALL_ROUNDS_COMPLETED, etc.
+
+Error handling
+--------------
+
+- Unknown game names throw UNKNOWN_GAME_TYPE.
+- Missing game throws GAME_NOT_FOUND.
+- Inactive game throws GAME_NOT_ACTIVE.
+- Unapproved team throws TEAM_NOT_APPROVED.
+- Invalid UUIDs are rejected in route handlers before service calls.
+- Submissions require the round to belong to the team and have status ACTIVE.
+- Duplicate/colliding correct submissions can return ROUND_ALREADY_COMPLETED or
+  be treated as no-op depending on the code path.
+
+Validation/auth/authorization around dispatch
+---------------------------------------------
+
+- Team start route verifies JWT, requires teamId, validates gameId UUID, then
+  calls startTeamGameController.
+- Current round route verifies JWT and requires teamId.
+- Submission route verifies JWT, requires teamId, validates roundId UUID, and
+  validates answer with Zod.
+- Admin game start route verifies JWT, validates admin role, validates gameId,
+  then calls startGameController.
+
+Trace: team starts and plays Treasure Hunt
+-----------------------------------------
+
+1. Client clicks Play in components/dashboard/GameGrid.tsx.
+2. GameGrid calls POST /api/v1/games/[gameId]/start with credentials include.
+3. app/api/v1/games/[gameId]/start/route.ts calls verifyToken.
+4. Route extracts teamId from JWT and validates gameId UUID.
+5. Route calls startTeamGameController(teamId, gameId).
+6. Controller calls startTeamGameService.
+7. startTeamGameService:
+   - checks for existing team_game_results row for idempotency,
+   - checks team approval,
+   - verifies game exists and is active,
+   - creates team_game_results row,
+   - initializes team_round_progress rows,
+   - chooses handler with getTeamStartHandler(game.name).
+8. If game.name is "Treasure Hunt", handler is startTreasureHuntForTeam.
+9. startTreasureHuntForTeam:
+   - gets or assigns a route for the team,
+   - activates round 1,
+   - fetches clue for route/round 1,
+   - returns { round: 1, clue }.
+10. Client navigates to /games?gameId=...
+11. TreasureHuntGame fetches GET /api/v1/games/current/round.
+12. getCurrentRoundService finds the team's active game, resolves team state,
+    and dispatches to getTreasureHuntRound.
+13. getTreasureHuntRound returns active round/clue/attemptsLeft.
+14. Client submits POST /api/v1/rounds/[roundId]/submissions.
+15. submitAnswerService validates active team-round, gets round context, sees
+    gameName "Treasure Hunt", and calls submitTreasureHuntAnswer.
+16. submitTreasureHuntAnswer atomically consumes an attempt, checks answer,
+    records submission, advances round or fails/completes game, and returns
+    status to the client.
+
+How to add a new game engine
+----------------------------
+
+1. Create a new service under services/games/<newGame>Service.ts.
+2. Implement start game, start for team, get current round, and submit handlers.
+3. Add cases to getStartGameHandler, getCurrentRoundHandler, getTeamStartHandler,
+   and submission dispatch.
+4. Add any needed repository functions under lib/repositories.
+5. Add frontend component mapping in app/(app)/games/page.tsx.
+6. Add rows/configuration in games/rounds database tables.
+
+Design evaluation
+-----------------
+
+The design gives useful separation of concerns:
+
+- Routes stay generic and HTTP-focused.
+- Services handle orchestration.
+- Game-specific logic is isolated.
+- New games can be added by implementing a small expected handler surface and
+  registering the game name.
+
+Limitations:
+
+- The handler registry is split between switch statements and a map file. That
+  is workable but not perfectly centralized.
+- Game routing depends on exact game.name strings in the database.
+
+
+8. DUPLICATE REQUEST SPIKES - VERY HIGH PRIORITY
+================================================
+
+Which requests were duplicated
+------------------------------
+
+The repository provides evidence for two main duplicate/spike areas:
+
+1. POST /api/v1/games/[gameId]/start
+   - Triggered by rapid Play clicks or retries from the team dashboard.
+   - Fixed in frontend GameGrid and backend startTeamGameService idempotency.
+
+2. GET /api/v1/games/current/round
+   - Triggered by initial component load, realtime events, post-submit refreshes,
+     and possibly repeated state transitions.
+   - Fixed with per-component in-flight guards, pending fetch flags, debouncing,
+     relevant-event filtering, and meaningful-state comparisons.
+
+Where duplication originated
+----------------------------
+
+Frontend causes:
+
+- Play button could be clicked repeatedly before navigation/response completed.
+- Realtime subscriptions listened to games, teams, and team_round_progress
+  updates. A single user action could update DB rows and then echo back as
+  realtime events.
+- Several triggers could all call fetchCurrentRound: initial mount, realtime
+  event, post-submit fetch, and transition timers.
+- React Strict Mode is enabled in next.config.ts, which can make development
+  effect behavior noisier. The repo does not prove Strict Mode was the production
+  cause, so only mention it as a development amplifier, not the root cause.
+
+Backend causes:
+
+- Starting a team game performs several DB operations: result row creation, round
+  progress initialization, and game-specific team start logic.
+- Without idempotency, duplicate starts could repeat heavy initialization or
+  leave partial state under timeout.
+- Each authenticated request also validates the session against the DB.
+
+Symptoms / impact
+-----------------
+
+What the repo shows:
+
+- DB pool exhaustion is mentioned in git history/docs/comments.
+- Request bursts caused excessive API calls.
+- Start-game duplicate handling comments mention a prior call that created the
+  game_result row but timed out before inserting round progress rows.
+
+What cannot be determined from repo alone:
+
+- Exact production dashboard/log screenshots.
+- Exact number of duplicated requests per second.
+- Exact PostgreSQL error text.
+
+Root cause
+----------
+
+The safest explanation:
+
+"A user action or realtime DB update caused more than one frontend trigger to
+fire. Those triggers called the same game endpoints almost simultaneously. Each
+request hit authentication and then DB-heavy game state queries. Under live load,
+that amplified into connection pool pressure. The start-game path was especially
+sensitive because duplicate starts could overlap with initialization."
+
+Fixes and why they worked
+-------------------------
+
+Frontend start fix:
+
+- File: components/dashboard/GameGrid.tsx
+- Uses inFlightRef Set keyed by game_id.
+- If the same game_id is already in flight, it returns without making another
+  POST.
+- This stops rapid double-clicks from generating duplicate start requests.
+
+Backend start fix:
+
+- File: services/gameService.ts, startTeamGameService.
+- Checks getTeamGameResult(teamId, gameId) before heavy work.
+- createTeamGameResult uses ON CONFLICT(team_id, game_id) DO NOTHING.
+- Round progress initialization uses ON CONFLICT(team_id, round_id) DO NOTHING.
+- If round 1 is already active, activateFirstRoundRepo returns it.
+- If round 1 is already completed/failed, the service can return
+  { alreadyStarted: true }.
+- This makes duplicate starts converge instead of multiplying state changes.
+
+Current-round fetch fix:
+
+- Files:
+  - components/games/treasure-hunt/TreasureHuntGame.tsx
+  - components/games/blind-code/BlindCodeGame.tsx
+  - components/games/digit-manipulation/DigitManipulationGame.tsx
+  - components/games/quiz/QuizGame.tsx
+  - lib/teamRoundRealtime.ts
+- isFetchingRef prevents overlapping fetches.
+- pendingFetchRef records that one more fetch should run after the current fetch
+  completes.
+- debounceFetchRef coalesces rapid realtime events with a 200ms delay.
+- buildMeaningfulTeamRoundState and isMeaningfulTeamRoundStateEqual avoid
+  reapplying unchanged state.
+- Realtime filters ignore irrelevant teams and non-meaningful updates.
+- Digit Manipulation and other components use lastLocalSubmitRef patterns to
+  avoid immediate local-submit echoes from realtime.
+
+Answer to "What exactly happened when you had duplicate requests?"
+-----------------------------------------------------------------
+
+"The duplicate requests were mainly game-start and current-round requests. On
+the dashboard, rapid Play clicks could send multiple POST /games/:id/start
+requests before navigation completed. Inside the game screen, current-round
+fetches could be triggered by initial load, realtime table updates, and a
+post-submit refresh in the same short window. Because each request verified the
+session and ran DB queries, the burst increased pool pressure. We fixed it at
+both layers: frontend in-flight/debounce guards reduced duplicate calls, and the
+backend made team game start idempotent with unique constraints and ON CONFLICT
+so duplicate/retry calls returned existing state instead of redoing all setup."
+
+
+9. AUTHENTICATION-RELATED DATABASE LOAD - VERY HIGH PRIORITY
+============================================================
+
+What authentication queries
+---------------------------
+
+Every API route that calls verifyToken currently performs a DB session lookup:
+
+- Table: public.sessions
+- Query: match owner_type, owner_id, session_id and expires_at > NOW()
+- Function: validateSessionRepo in lib/repositories/sessionRepo.ts
+- Caller: verifyToken in middleware/verifyToken.ts
+
+The lookup exists so revoked/replaced/expired sessions are rejected even if the
+JWT signature is valid.
+
+Why it was queried repeatedly/unnecessarily
+-------------------------------------------
+
+There were two related load sources in history:
+
+1. Per-request session validation:
+   - Any authenticated API call does verifyToken.
+   - During duplicate request spikes, this means duplicate API calls also
+     duplicate sessions table lookups.
+   - Current code keeps this security check.
+
+2. Client-side session monitoring history:
+   - A previous useSessionRealtime implementation polled every 15 seconds and
+     queried Supabase sessions directly with the anon key.
+   - Commit c55c17d says that direct anon query was blocked by RLS, returned
+     null, and was interpreted as session-not-found, causing forced logout.
+   - It was changed to call /api/auth/session, then later commit ccd41a8 removed
+     auto-logout triggers and polling behavior so only explicit logout logs out.
+   - Current useSessionRealtime only subscribes to sessions realtime updates and
+     does not poll /api/auth/session.
+
+How the problem was detected
+----------------------------
+
+Repo evidence:
+
+- Commit names mention "debug: removed unwanted session validations",
+  "Fix instant logout", and "Remove all auto-logout triggers".
+- c55c17d commit message explicitly explains the Supabase anon sessions query
+  bug and forced logout every 15 seconds.
+- Duplicate request/pool exhaustion docs connect repeated gameplay requests to
+  DB pressure.
+
+Exact production monitoring/log source is not present in the repo.
+
+What changed
+------------
+
+- Earlier commit 4a8c8c5 removed validateSessionController from verifyToken and
+  added a short in-memory session cache, reducing DB reads but weakening the
+  revoked-session check. This was not the final design.
+- Later commit 031df27 restored DB session validation directly in verifyToken,
+  removed the session cache, and added expires_at > NOW() to the query. This
+  favored correctness/security.
+- Commit c55c17d replaced direct Supabase anon sessions-table polling with the
+  app's own /api/auth/session endpoint.
+- Commit ccd41a8 then removed auto-logout polling behavior from
+  useSessionRealtime. Current useSessionRealtime subscribes to sessions table
+  changes but does not verify/poll on every interval.
+- Duplicate request fixes reduced the number of authenticated API calls, which
+  indirectly reduced repeated auth DB lookups.
+
+Problem -> root cause -> fix -> result
+--------------------------------------
+
+Problem:
+
+- Auth/session checks contributed to DB load because every protected API request
+  validates the session in the database, and duplicate frontend triggers created
+  unnecessary protected requests.
+- A historical session-monitoring approach also polled/queried session state and
+  had an RLS-related false-negative logout bug.
+
+Root cause:
+
+- Too many frontend-triggered authenticated requests.
+- Session validation was attached to every protected request.
+- The previous direct Supabase anon session query was not a valid way to read the
+  sessions table under RLS.
+
+Fix:
+
+- Keep secure per-request DB validation for APIs.
+- Remove/avoid noisy client polling/auto-logout behavior.
+- Filter/debounce/dedupe frontend gameplay requests.
+- Make start-game idempotent to keep retries cheap/safe.
+
+Result:
+
+- Current code still performs DB validation per authenticated API call, but the
+  app reduces avoidable calls and no longer has the old session polling/forced
+  logout loop. The exact numeric DB load reduction is not available in repo.
+
+
+10. GAME/EVENT LOGIC - MEDIUM PRIORITY
+======================================
+
+Event/game creation
+-------------------
+
+- Admin creates games through app/api/admin/games/route.ts.
+- Body is validated by validators/gameSchema.ts.
+- createGameController -> createGame -> createGameRepo inserts into games.
+- Admin starts a game through app/api/v1/admin/games/[gameId]/start/route.ts.
+- startGameService fetches game metadata, ensures it is not already active, then
+  dispatches to the game-specific start handler.
+
+For Treasure Hunt start:
+
+- startTreasureHuntGame fetches approved teams and routes in parallel.
+- It requires enough routes for teams.
+- It maps teams to routes.
+- It inserts team_routes and initializes team_round_progress in parallel.
+- It activates the game.
+
+Participant joining / team game start
+-------------------------------------
+
+- Team clicks Play from dashboard.
+- POST /api/v1/games/[gameId]/start authenticates team and calls
+  startTeamGameService.
+- startTeamGameService creates a team_game_results row, initializes progress
+  rows, activates first round via game-specific handler, and returns first-round
+  data.
+
+Question/answer flow
+--------------------
+
+- Game component fetches current round from GET /api/v1/games/current/round.
+- getCurrentRoundService uses team_game_results to find active game, resolves
+  team state with teamGameStateResolver, and dispatches to current-round handler.
+- Client submits answer to POST /api/v1/rounds/[roundId]/submissions.
+- submitAnswerService verifies active team-round and dispatches to the correct
+  submit function by gameName.
+
+Scoring / leaderboard/results
+-----------------------------
+
+- team_game_results stores started_at, completed_at, completion_time,
+  penalty_seconds, and status.
+- completeTeamGameResult computes completion_time as NOW() - started_at plus
+  penalty seconds.
+- markTimedOutTeamGameResults marks in-progress results TIME_OVER when admin
+  ends a game.
+- leaderboardService uses getLeaderboardTeamsRepo and computeLeaderboard.
+- Penalties are adjusted through admin penalty APIs and audit logs.
+
+Important game state
+--------------------
+
+- Game-level state: games.status and games.is_active.
+- Team-game state: team_game_results.status:
+  IN_PROGRESS, COMPLETED, FAILED, TIME_OVER.
+- Team-round state: team_round_progress.status:
+  LOCKED, ACTIVE, COMPLETED, FAILED.
+- teamGameStateResolver gives the frontend authoritative teamState/messageCode
+  with priority COMPLETED > FAILED > TIME_OVER > IN_PROGRESS.
+
+Representative flow: Treasure Hunt
+----------------------------------
+
+1. Admin starts Treasure Hunt.
+2. Backend assigns approved teams to routes and creates locked round progress.
+3. Team clicks Play.
+4. Backend creates/gets team_game_results, initializes team round rows, assigns
+   route if needed, activates round 1, and returns clue.
+5. Team fetches current round. Backend returns active clue and attempts left.
+6. Team submits answer.
+7. Backend increments attempt_count atomically.
+8. If correct, backend inserts submission, completes current round, activates
+   next round in a transaction.
+9. If incorrect and attempts remain, backend records submission and returns
+   attemptsLeft.
+10. If attempts are exhausted, backend marks round failed.
+11. After final round, backend completes team_game_results.
+
+
+11. CONCURRENCY + REAL USERS - HIGH PRIORITY
+============================================
+
+What the users were doing
+-------------------------
+
+The repository does not contain a formal load-test report. Based on app
+behavior, approximately 50 live users would be teams logging in, opening the
+dashboard, clicking Play, receiving realtime game updates, fetching current
+round state, and submitting answers.
+
+What happened under concurrent requests
+---------------------------------------
+
+Repo-supported issues:
+
+- Duplicate/repeated current-round and start-game requests increased API and DB
+  load.
+- DB pool exhaustion is mentioned in history docs/comments.
+- A team start request could partially complete before timeout: result row
+  created before progress rows were inserted.
+
+How it was fixed
+----------------
+
+- Frontend in-flight guards for Play/start.
+- Frontend fetch dedupe/debounce for current round.
+- Realtime event filtering to current team and meaningful changes.
+- Backend idempotency for startTeamGameService.
+- DB unique constraints plus ON CONFLICT.
+- Atomic updates/transactions for round advancement and attempts.
+- Pool configuration and timeouts in lib/db.ts.
+
+Same request sent twice
+-----------------------
+
+- Start team game:
+  - Safe/idempotent. Unique (team_id, game_id), getTeamGameResult check, and
+    ON CONFLICT prevent duplicate result rows.
+  - Round initialization is idempotent with ON CONFLICT.
+  - Round 1 activation tolerates already ACTIVE.
+
+- Submit answer:
+  - Partly protected, but not fully idempotent by request ID.
+  - submitAndDecrementAttemptRepo atomically consumes attempts only if ACTIVE
+    and attempt_count < maxAttempts.
+  - Correct answer advancement uses status = 'ACTIVE' guard inside a transaction.
+  - Duplicate correct submissions after the first may fail or return an already
+    completed signal depending on timing/game.
+  - There is no client-provided idempotency key for submissions.
+
+- Final Quiz V2 submission:
+  - final_submissions unique on team_id.
+  - updateFinalSubmissionRepo only updates if evaluated_at IS NULL, limiting
+    attempts.
+
+Many users submit simultaneously
+--------------------------------
+
+- Different teams update different team_round_progress rows, so PostgreSQL can
+  handle them independently up to pool/database capacity.
+- Same team/round concurrent submissions are guarded by status and attempt_count
+  conditions.
+- Correct answer round advancement is transactional.
+- There is a simple in-memory per-team submission rate limiter in
+  services/submissionService.ts with a 2-second window. This works in a
+  single-process deployment but is not distributed.
+
+Many users authenticate simultaneously
+--------------------------------------
+
+- Login uses rateLimit in memory.
+- Team login does DB lookups for team/leader email, then Supabase Auth password
+  verification, then a sessions upsert.
+- sessions unique(owner_type, owner_id) means a new login replaces/rotates the
+  owner's session_id.
+- The in-memory rate limiter and pg Pool are the main local controls; there is
+  no distributed rate limiter.
+
+Multiple game-engine requests simultaneously
+--------------------------------------------
+
+- Game services use PostgreSQL as the source of truth.
+- State transitions are guarded by SQL WHERE clauses and transactions.
+- Some read queries are parallelized with Promise.all where independent.
+- The pool caps local DB concurrency.
+
+Remaining scalability limitations
+---------------------------------
+
+- In-memory rate limits do not work across multiple server instances.
+- In-memory frontend protections reduce browser duplicates but do not replace
+  backend idempotency keys.
+- Submissions do not have request idempotency keys.
+- Supabase Realtime has documented scale caveats in docs/realtime-contract.md,
+  including table subscriber/event limitations.
+- Pool max is per app process. Multiple deployed instances could multiply total
+  DB connections.
+- Some route protections/error responses are inconsistent.
+
+
+12. SECURITY - MEDIUM PRIORITY
+==============================
+
+Implemented protections
+-----------------------
+
+- Team passwords are stored/verified by Supabase Auth.
+- App sessions use signed JWTs with 7-day expiration.
+- JWT stored in HTTP-only cookie.
+- secure cookie flag enabled in production.
+- sameSite lax cookie setting.
+- API verifyToken checks JWT and sessions table.
+- Logout revokes session row and clears cookie.
+- Single-session behavior through unique(owner_type, owner_id) and session_id
+  rotation.
+- Backend RBAC through validateAdmin on most admin APIs.
+- Zod validation for several request bodies.
+- UUID validation for path params in important routes.
+- Parameterized SQL via pg ($1, $2, etc.) protects against SQL injection in
+  repository queries.
+- CSRF Origin check in middleware.ts for mutating API methods when Origin header
+  is present.
+- Simple in-memory rate limiting on login, registration, team name check, and
+  submissions.
+- Secrets are expected through environment variables in current DB/auth config.
+
+Not implemented / caveats
+-------------------------
+
+- Admin passwords are compared directly from environment variables; no app-side
+  hashing is present.
+- bcrypt is installed but not used in inspected code.
+- Rate limiter is in-memory and not distributed.
+- No explicit refresh token flow for app JWT.
+- No request idempotency key for answer submissions.
+- app/api/v1/admin/games/route.ts appears to miss validateAdmin.
+- Some endpoints return 400 for auth/authorization errors instead of consistent
+  401/403.
+- middleware.ts API path handling does not itself enforce auth/RBAC; route
+  handlers must do it.
+- Supabase service role client bypasses RLS. The code comments correctly warn to
+  use it only for Supabase Auth admin operations.
+
+
+13. INTERVIEW CHEAT SHEET
+=========================
+
+A. 30-second project explanation
+--------------------------------
+
+ClueLess is a Next.js/TypeScript live team-competition platform. Teams register,
+log in, see active games, start gameplay, receive round-specific challenges, and
+submit answers. Admins control games, teams, registration, progress,
+leaderboard, and penalties. The backend follows a route -> controller -> service
+-> repository -> PostgreSQL architecture, uses JWT cookies for sessions,
+Supabase Auth for team password verification, native pg for database access, and
+a dispatch system that routes generic game requests to the correct game engine.
+
+B. 2-minute technical explanation
+---------------------------------
+
+The app is built with Next.js 15 App Router and TypeScript. API routes are thin
+HTTP boundaries. They authenticate using an HTTP-only JWT cookie, validate input
+with Zod/UUID checks, then call controllers and services. Business logic lives in
+services, while lib/repositories contains parameterized SQL through a shared pg
+Pool.
+
+Authentication is hybrid: Supabase Auth owns team password hashing and
+verification, while ClueLess issues its own JWT after login. The JWT contains
+role and sessionId, expires in seven days, and is stored in a secure HTTP-only
+cookie. Every protected API request verifies the JWT and checks the sessions
+table so replaced/revoked sessions are caught.
+
+Game flow is generic at the API level but dispatched by game name in the service
+layer. A current-round or submission request is authenticated, associated with
+teamId from the token, then routed to Treasure Hunt, Blind Code, Digit
+Manipulation, or Quiz V2 handlers. PostgreSQL stores game, team, round,
+progress, submission, and result state. Concurrency is handled with unique
+constraints, ON CONFLICT, SQL status guards, and transactions for critical round
+advancement.
+
+The biggest production-style issues were duplicate request spikes and DB pool
+pressure. The fixes were frontend in-flight/debounce guards, meaningful realtime
+event filtering, backend idempotency for game starts, and a shared pg Pool with
+explicit limits/timeouts.
+
+C. Architecture explanation
+---------------------------
+
+The backend is layered:
+
+app/api/**/route.ts -> controllers -> services -> lib/repositories -> PostgreSQL
+
+Routes deal with HTTP, cookies, params, body parsing, and status codes.
+Controllers are thin delegation/validation wrappers. Services hold business
+logic like dispatch, state resolution, answer checking, and orchestration.
+Repositories run SQL through pg. This separation makes the code easier to debug:
+if an endpoint fails, you can isolate whether the issue is HTTP validation,
+business logic, or database access.
+
+D. Authentication explanation
+-----------------------------
+
+Team registration creates a Supabase Auth user for the leader email, then inserts
+team/member rows in PostgreSQL. Login first validates input. Admin login compares
+against ADMIN_STRINGS/ADMIN_PASS. Team login finds the team and leader email,
+then verifies password with Supabase signInWithPassword. After either login
+succeeds, ClueLess creates/replaces a sessions row, signs a seven-day HS256 JWT
+with role and sessionId, and stores it in an HTTP-only cookie. API requests call
+verifyToken, which verifies the JWT and checks the sessions table for matching
+owner/session/expiry.
+
+E. RBAC explanation
+-------------------
+
+The real app roles are admin and team. Page middleware redirects users based on
+role, but sensitive API endpoints also enforce backend checks. Admin endpoints
+usually call verifyToken and validateAdmin. Team gameplay endpoints require a
+valid token and take teamId from the JWT, so users cannot submit as another team
+by changing the request body. Caveat: app/api/v1/admin/games/route.ts appears to
+authenticate but not call validateAdmin.
+
+F. PostgreSQL explanation
+-------------------------
+
+PostgreSQL stores all durable state. The app uses pg directly, not an ORM. Key
+tables are teams, members, sessions, games, rounds, team_round_progress,
+submissions, team_game_results, reward_words, final_submissions, route tables,
+and admin audit tables. Important constraints include unique team names, game
+names, one round number per game, one progress row per team-round, one result per
+team-game, and one session per owner. Transactions are used for team/member
+registration and atomic round advancement.
+
+G. Connection-pooling explanation
+---------------------------------
+
+The current DB layer exports one shared pg Pool from lib/db.ts with environment
+config, SSL, max 20 connections, idle timeout, connection timeout, and 15-second
+query/statement timeouts. Historically the DB config used hardcoded credentials
+and lacked explicit limits/timeouts. During live use, duplicate request bursts
+put pressure on the pool. The fix was not just increasing max from 5 to 20; it
+also involved reducing duplicate requests, making team game start idempotent,
+and adding DB timeouts so slow work did not hold clients forever.
+
+H. Dispatch-system explanation
+------------------------------
+
+The dispatch system lets generic endpoints support multiple game engines.
+gameService.ts maps game.name to start/current/team-start handlers. For
+submissions, submissionService gets round context from the DB, including gameName
+and configuration, then calls the matching game-specific submit function. This
+keeps HTTP routes stable and isolates game logic under services/games. Adding a
+new game means implementing that service's handler functions, registering it in
+the dispatch switches/maps, adding DB rows/configuration, and adding the frontend
+component mapping.
+
+I. Duplicate-request incident explanation
+-----------------------------------------
+
+The duplicate requests were mainly POST /api/v1/games/:gameId/start and
+GET /api/v1/games/current/round. Rapid Play clicks could send multiple start
+requests. In game screens, initial load, realtime DB updates, and post-submit
+refreshes could all fetch the current round close together. Since every request
+also performed auth/session validation and DB game-state queries, bursts created
+pool pressure. Fixes included GameGrid's inFlightRef guard, game component
+isFetchingRef/pendingFetchRef/debounceFetchRef logic, realtime filtering to
+meaningful current-team events, and backend idempotency using unique constraints
+and ON CONFLICT.
+
+J. Authentication DB-load incident explanation
+----------------------------------------------
+
+Protected API requests call verifyToken, which verifies JWT and queries sessions
+to ensure the session is still active and not expired. During duplicate request
+spikes, those repeated API calls also repeated session DB checks. Historically,
+useSessionRealtime also had a polling/direct Supabase sessions query issue: the
+anon query was blocked by RLS and caused false forced logouts every 15 seconds.
+The current code removed the polling/auto-logout behavior and relies on route
+verification plus realtime monitoring. Duplicate-request fixes reduced avoidable
+auth DB lookups, while keeping secure per-request session validation.
+
+K. Biggest scalability limitation
+---------------------------------
+
+The biggest scalability limitation is that several controls are single-process:
+the pg Pool limit is per app instance, rate limits are in-memory, and there are
+no distributed idempotency keys for submissions. Scaling horizontally would need
+careful total DB connection budgeting, distributed rate limiting, and stronger
+idempotency.
+
+L. Biggest technical challenge
+------------------------------
+
+The biggest challenge was making live gameplay stable under concurrent real
+users. The system had to handle realtime updates, duplicate clicks, repeated
+current-round fetches, and simultaneous submissions without corrupting game
+state or exhausting database connections. The answer was layered: frontend
+dedupe/debounce, backend idempotency, SQL constraints, guarded updates, and
+transactions.
+
+M. Likely interviewer questions and key facts
+---------------------------------------------
+
+1. What does ClueLess do?
+Key facts: live multi-game team competition platform; teams play rounds and
+submit answers; admins manage games, teams, registration, progress, penalties,
+and leaderboard.
+
+2. What is the architecture?
+Key facts: Next.js App Router; API route -> controller -> service ->
+repository -> PostgreSQL; services contain business logic; repositories contain
+SQL through pg.
+
+3. Why did you use a layered backend?
+Key facts: separates HTTP handling, validation, orchestration, and DB queries;
+makes dispatch and debugging cleaner; prevents routes from containing game/DB
+logic.
+
+4. How does login work?
+Key facts: Zod validation; admin env credential path; team path fetches team and
+leader email; Supabase signInWithPassword verifies team password; app creates
+session row; app signs JWT; cookie set.
+
+5. Are passwords hashed?
+Key facts: team passwords are handled by Supabase Auth; app does not call bcrypt;
+admin passwords are direct env string comparisons.
+
+6. What is in the JWT?
+Key facts: role, sessionId, plus adminName for admin or teamId/teamName for
+team; HS256; 7-day expiration; signed with JWT_SECRET.
+
+7. Why use a sessions table if JWTs are stateless?
+Key facts: sessions table enables revocation/replacement/single-login checks;
+verifyToken validates JWT and DB session row; unique(owner_type, owner_id)
+rotates session per owner.
+
+8. How are cookies configured?
+Key facts: session cookie; HTTP-only; secure in production; sameSite lax; path
+"/"; maxAge seven days; logout deletes cookie and revokes session.
+
+9. How is RBAC enforced?
+Key facts: JWT role admin/team; middleware protects pages; API handlers call
+verifyToken and validateAdmin for most admin APIs; teamId comes from JWT for
+team APIs.
+
+10. Is authorization frontend-only?
+Key facts: no, most sensitive authorization is backend enforced; caveat that
+app/api/v1/admin/games/route.ts appears to miss validateAdmin.
+
+11. What database library is used?
+Key facts: native pg Pool; no ORM; repository layer uses parameterized SQL.
+
+12. What are the most important tables?
+Key facts: teams, members, sessions, games, rounds, team_round_progress,
+submissions, team_game_results, reward_words, final_submissions, route tables.
+
+13. What constraints help correctness?
+Key facts: unique team names; unique game names; unique (game_id, round_number);
+unique (team_id, round_id); unique (team_id, game_id); unique owner session;
+unique team route; unique final submission per team.
+
+14. How did you handle duplicate Play clicks?
+Key facts: GameGrid inFlightRef prevents duplicate frontend POSTs; backend
+startTeamGameService checks existing team_game_results; ON CONFLICT makes DB
+inserts idempotent.
+
+15. What happened with duplicate current-round requests?
+Key facts: multiple triggers from mount, realtime, and post-submit refreshes;
+fixed with isFetchingRef, pendingFetchRef, 200ms debounce, event filtering, and
+meaningful-state comparison.
+
+16. How does the dispatch system work?
+Key facts: gameService maps game.name to start/current/team-start handlers;
+submissionService reads round context and switches on gameName; game services
+implement engine-specific logic.
+
+17. Trace a submission.
+Key facts: client POST submissions; route verifies JWT and validates input;
+controller checks answer type; service rate-limits and verifies active round;
+round context determines game engine; engine updates DB and returns status.
+
+18. How do you handle concurrency on submissions?
+Key facts: attempt decrement is atomic with status ACTIVE and attempt_count
+guard; correct advancement uses transaction and status guard; no explicit
+idempotency key, so duplicate submissions are controlled but not perfectly
+idempotent.
+
+19. What caused DB connection pressure?
+Key facts: duplicate request bursts plus per-request auth/game DB queries;
+historical small pool and missing timeouts; fixed by request dedupe,
+idempotency, pool limits/timeouts, and max 20.
+
+20. What would you improve next?
+Key facts: distributed rate limiter, explicit idempotency keys for submissions,
+consistent validateAdmin on all admin routes, consistent 401/403 errors,
+centralized dispatch registry, total DB connection budgeting for horizontal
+scaling, and production metrics around DB pool usage.
+
